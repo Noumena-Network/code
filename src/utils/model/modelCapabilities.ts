@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { mkdir, writeFile } from 'fs/promises'
 import isEqual from 'lodash-es/isEqual.js'
@@ -14,7 +15,12 @@ import { lazySchema } from '../lazySchema.js'
 import { isEssentialTrafficOnly } from '../privacyLevel.js'
 import { jsonStringify } from '../slowOperations.js'
 import { getCurrentSubscriptionSessionState } from '../subscriptionSession.js'
-import { getAPIProvider, isFirstPartyNoumenaBaseUrl } from './providers.js'
+import {
+  getAPIProvider,
+  getOpenAICompatBaseUrl,
+  isFirstPartyNoumenaBaseUrl,
+  isOpenAICompatByokActive,
+} from './providers.js'
 
 // .strip() — don't persist internal-only fields (mycro_deployments etc.) to disk
 const ModelCapabilitySchema = lazySchema(() =>
@@ -36,15 +42,54 @@ const CacheFileSchema = lazySchema(() =>
 
 export type ModelCapability = z.infer<ReturnType<typeof ModelCapabilitySchema>>
 
+function positiveFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : undefined
+}
+
+/**
+ * Normalize a model entry from either first-party `/v1/models` or an
+ * OpenAI-compatible BYOK `/v1/models` response (which commonly advertises
+ * `context_length`, `context_window`, or `max_model_len`).
+ */
+export function parseModelCapability(entry: unknown): ModelCapability | undefined {
+  if (!entry || typeof entry !== 'object') return undefined
+  const raw = entry as Record<string, unknown>
+  const maxInputTokens =
+    positiveFiniteNumber(raw.max_input_tokens) ??
+    positiveFiniteNumber(raw.context_length) ??
+    positiveFiniteNumber(raw.context_window) ??
+    positiveFiniteNumber(raw.max_model_len)
+  const maxTokens =
+    positiveFiniteNumber(raw.max_tokens) ??
+    positiveFiniteNumber(raw.max_completion_tokens) ??
+    positiveFiniteNumber(raw.max_output_tokens)
+  const result = ModelCapabilitySchema().safeParse({
+    id: raw.id,
+    ...(maxInputTokens !== undefined ? { max_input_tokens: maxInputTokens } : {}),
+    ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+  })
+  return result.success ? result.data : undefined
+}
+
 function getCacheDir(): string {
   return join(getClaudeConfigHomeDir(), 'cache')
 }
 
 function getCachePath(): string {
+  if (isOpenAICompatByokActive()) {
+    const baseUrl = (getOpenAICompatBaseUrl() ?? '')
+      .replace(/\/+$/, '')
+      .toLowerCase()
+    const key = createHash('sha256').update(baseUrl).digest('hex').slice(0, 12)
+    return join(getCacheDir(), `model-capabilities-byok-${key}.json`)
+  }
   return join(getCacheDir(), 'model-capabilities.json')
 }
 
 function isModelCapabilitiesEligible(): boolean {
+  if (isOpenAICompatByokActive()) return true
   if ((process.env.NCODE_BUILD_MODE !== 'noumena' && process.env.USER_TYPE !== 'ant')) return false
   if (getAPIProvider() !== 'firstParty') return false
   if (!isFirstPartyNoumenaBaseUrl()) return false
@@ -86,21 +131,23 @@ export function getModelCapability(model: string): ModelCapability | undefined {
 export async function refreshModelCapabilities(): Promise<void> {
   if (!isModelCapabilitiesEligible()) return
   if (isEssentialTrafficOnly()) return
-  if (getAuthHeaders().error) {
+  const isByok = isOpenAICompatByokActive()
+  if (!isByok && getAuthHeaders().error) {
     logForDebugging('[modelCapabilities] skipped: no auth available')
     return
   }
 
   try {
     const inferenceClient = await getInferenceClient({ maxRetries: 1 })
-    const betas = getCurrentSubscriptionSessionState()
-      .isOauthBackedFirstPartySession
-      ? [OAUTH_BETA_HEADER]
-      : undefined
+    const betas =
+      !isByok &&
+      getCurrentSubscriptionSessionState().isOauthBackedFirstPartySession
+        ? [OAUTH_BETA_HEADER]
+        : undefined
     const parsed: ModelCapability[] = []
     for await (const entry of inferenceClient.listModels({ betas })) {
-      const result = ModelCapabilitySchema().safeParse(entry)
-      if (result.success) parsed.push(result.data)
+      const capability = parseModelCapability(entry)
+      if (capability) parsed.push(capability)
     }
     if (parsed.length === 0) return
 
